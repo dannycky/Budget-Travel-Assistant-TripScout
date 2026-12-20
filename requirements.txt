@@ -5,3 +5,5 @@ langchain-core
 langchain-community
 langchain-text-splitters
 langgraph
+rank-bm25
+requests

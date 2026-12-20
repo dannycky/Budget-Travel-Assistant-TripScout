@@ -36,12 +36,8 @@ OPENROUTER_API_KEY=...
 SERPAPI_API_KEY=...
 
 # Optional — any OpenRouter model that supports tool/function calling
-# (defaults to deepseek/deepseek-v3.2 if unset)
+# (defaults to nvidia/nemotron-3-ultra-550b-a55b:free if unset)
 MODEL_NAME=deepseek/deepseek-v3.2
-
-# Optional — custom OpenAI-compatible API base for the chat LLM
-# (defaults to https://openrouter.ai/api/v1 if unset)
-OPENAI_API_BASE=https://openrouter.ai/api/v1
 ```
 
 ## Run
