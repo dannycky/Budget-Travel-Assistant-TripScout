@@ -42,9 +42,20 @@
     .ai-content p:last-child { margin-bottom: 0; }
     .ai-content strong { font-weight: 700; color: #58009e; }
     .ai-content ol, .ai-content ul { margin: 4px 0 12px; padding-left: 22px; }
+    .ai-content ol { list-style: decimal; } /* Tailwind's reset hides list markers */
+    .ai-content ul { list-style: disc; }
     .ai-content li { margin-bottom: 6px; }
     .ai-content li::marker { color: #e6007e; font-weight: 700; }
     .ai-content a { color: #58009e; text-decoration: underline; }
+    .ai-content :is(h2, h3, h4, h5, h6) { margin: 16px 0 8px; font-size: 16px; font-weight: 700; }
+    .ai-content :is(h2, h3) { font-size: 18px; }
+    .ai-content hr { margin: 14px 0; border-color: #eadff6; }
+    .ai-content blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid #d9c6ee; }
+    .ai-content code { padding: 1px 5px; border-radius: 4px; background: #f7f2fc; font-size: 0.9em; }
+    .ai-content .table-wrap { margin: 4px 0 14px; overflow-x: auto; }
+    .ai-content table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.4; }
+    .ai-content th { background: #f7f2fc; color: #58009e; font-weight: 700; text-align: left; }
+    .ai-content th, .ai-content td { padding: 7px 10px; border-bottom: 1px solid #eadff6; vertical-align: top; }
   </style>
 </head>
 <body class="bg-gradient-to-br from-[#f5f0fa] via-[#efe4f9] to-[#e9d9f7] min-h-screen flex items-center justify-center p-4">
@@ -106,63 +117,90 @@
               .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     }
 
-    // Convert **bold** to <strong> (removing the ** markers)
-    function renderBold(s) {
-      return s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+    // Markdown links [label](url) and bare URLs (http/https only).
+    // Runs on escaped text, so a bare URL ends at an escaped <, > or quote, or at **.
+    const LINK = /\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|(https?:\/\/(?:(?!&lt;|&gt;|&quot;|\*\*)[^\s()`]|\([^\s()]*\))+)/g;
+
+    // Render inline markdown in escaped text: `code`, links, **bold** and *italic*.
+    // Finished tags are set aside first, so bold/italic can't alter a URL.
+    function renderInline(s) {
+      const tags = [];
+      const keep = (html) => `\u0000${tags.push(html) - 1}\u0000`;
+      return s
+        .replace(/`([^`]+)`/g, (_, code) => keep(`<code>${code}</code>`))
+        .replace(LINK, (_, label, url, bare) => {
+          const end = bare ? bare.match(/[.,:!?*]*$/)[0] : ""; // closing punctuation is not part of the URL
+          const href = url || bare.slice(0, bare.length - end.length);
+          const text = label || href.replace(/^https?:\/\/(www\.)?/, "").split("?")[0];
+          return keep(`<a href="${href}" target="_blank" rel="noopener" class="link link-primary underline break-words">`) + text + keep("</a>") + end;
+        })
+        .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/(^|[^*\w])\*([^\s*](?:[^*]*[^\s*])?)\*(?![*\w])/g, "$1<em>$2</em>")
+        .replace(/\u0000(\d+)\u0000/g, (_, i) => tags[i]);
     }
 
-    // Convert bare URLs into clickable links (http/https only, safe after escapeHtml)
-    function renderLinks(s) {
-      return s.replace(/(https?:\/\/[^\s&lt;&gt;\)]+)/g, '<a href="$1" target="_blank" rel="noopener" class="link link-primary underline break-all">$1</a>');
+    // "| a | b |" -> ["a", "b"]
+    function tableCells(line) {
+      return line.replace(/^\||\|$/g, "").split("|").map(c => c.trim());
     }
 
-    // Format a raw AI response into readable HTML:
-    // - splits walls of text into paragraphs
-    // - renders **bold** as real bold text
-    // - renders numbered lists (1. ...) and bullet lists (- ...) as styled lists
+    function renderTable(header, rows) {
+      const row = (cells, tag) => `<tr>${header.map((_, i) => `<${tag}>${renderInline(cells[i] || "")}</${tag}>`).join("")}</tr>`;
+      return `<div class="table-wrap"><table><thead>${row(header, "th")}</thead><tbody>${rows.map(r => row(r, "td")).join("")}</tbody></table></div>`;
+    }
+
+    // Format a raw AI response into readable HTML: paragraphs, headings, tables,
+    // numbered and bullet lists, quotes and dividers, plus the inline styles above.
     function formatResponse(raw) {
-      let text = escapeHtml(raw);
-      text = text.replace(/\r\n/g, "\n");
+      const lines = escapeHtml(raw.replace(/\u0000/g, "")).split(/\r?\n/).map(l => l.trim());
+      const isDivider = (l) => /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/.test(l) && l.includes("|");
 
-      const blocks = [];
-      let currentList = null; // "ol" | "ul" | null
-      let listItems = [];
+      let html = "";
+      let list = null; // { type: "ol" | "ul", start, items }
 
       const flushList = () => {
-        if (currentList) { blocks.push({ type: currentList, items: listItems }); currentList = null; }
+        if (!list) return;
+        const start = list.start > 1 ? ` start="${list.start}"` : "";
+        html += `<${list.type}${start}>${list.items.map(i => `<li>${renderInline(i)}</li>`).join("")}</${list.type}>`;
+        list = null;
+      };
+      const addItem = (type, text, start) => {
+        if (!list || list.type !== type) { flushList(); list = { type, start, items: [] }; }
+        list.items.push(text);
       };
 
-      const lines = text.split("\n");
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) { flushList(); continue; }
-
-        const olMatch = line.match(/^(\d+)[.)]\s+(.*)$/);
-        const ulMatch = (!olMatch && !line.startsWith("**")) ? line.match(/^[-*]\s+(.*)$/) : null;
-
-        if (olMatch) {
-          if (currentList !== "ol") { flushList(); currentList = "ol"; listItems = []; }
-          listItems.push(olMatch[2]);
-        } else if (ulMatch) {
-          if (currentList !== "ul") { flushList(); currentList = "ul"; listItems = []; }
-          listItems.push(ulMatch[1]);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        let m;
+        if (!line) {
+          flushList();
+        } else if (line.includes("|") && isDivider(lines[i + 1] || "")) {
+          flushList();
+          const header = tableCells(line);
+          const rows = [];
+          for (i += 2; i < lines.length && lines[i].includes("|"); i++) rows.push(tableCells(lines[i]));
+          i--; // the for loop moves on to the first line after the table
+          html += renderTable(header, rows);
+        } else if (/^([-*_])\1{2,}$/.test(line)) {
+          flushList();
+          html += "<hr>";
+        } else if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*$/))) {
+          flushList();
+          const level = Math.min(m[1].length + 1, 6); // the page title is the h1
+          html += `<h${level}>${renderInline(m[2])}</h${level}>`;
+        } else if ((m = line.match(/^(\d+)[.)]\s+(.*)$/))) {
+          addItem("ol", m[2], Number(m[1]));
+        } else if ((m = line.match(/^[-*]\s+(.*)$/))) {
+          addItem("ul", m[1]);
+        } else if ((m = line.match(/^&gt;\s?(.*)$/))) {
+          flushList();
+          html += `<blockquote>${renderInline(m[1])}</blockquote>`;
         } else {
           flushList();
-          blocks.push({ type: "p", text: line });
+          html += `<p>${renderInline(line)}</p>`;
         }
       }
       flushList();
-
-      let html = "";
-      for (const b of blocks) {
-        if (b.type === "ol") {
-          html += `<ol>${b.items.map(i => `<li>${renderLinks(renderBold(i))}</li>`).join("")}</ol>`;
-        } else if (b.type === "ul") {
-          html += `<ul>${b.items.map(i => `<li>${renderLinks(renderBold(i))}</li>`).join("")}</ul>`;
-        } else {
-          html += `<p>${renderLinks(renderBold(b.text))}</p>`;
-        }
-      }
       return html;
     }
 
