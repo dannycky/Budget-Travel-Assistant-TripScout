@@ -7,9 +7,12 @@ questions with grounded context.
 """
 
 import os
+import re
 from datetime import date, datetime
 from glob import glob
+from itertools import count
 from typing import Annotated, TypedDict, List, Optional
+from urllib.parse import quote, quote_plus
 
 import requests as requests_lib
 from dotenv import load_dotenv
@@ -86,6 +89,12 @@ Choose the tool based on what the user is asking:
      recommended window.
 --- End of Tool Routing Rules ---
 
+--- LINK RULES ---
+Links in tool results are short: https://tripscout.local/ and a number. Copy
+them exactly, as [label](link). The app replaces each one with the real booking
+page before the user sees your answer, so never mention or explain them.
+--- End of Link Rules ---
+
 --- FLIGHT SEARCH TOOL RULES ---
 When the user asks about flights, fares, or prices between cities/airports:
 1. ALWAYS convert city names into their 3-letter IATA airport codes before
@@ -140,6 +149,31 @@ When answering from search_travel_guides results:
 3. The guides are curated for budget travellers — prioritise free and
    cheap options when recommending.
 --- End of Travel Guides Rules ---"""
+
+
+# =====================================================================
+# Booking links
+# =====================================================================
+# Real booking links are long, and the LLM can miscopy them. The tools give it
+# short stand-ins instead, and TravelChatbot.ask() puts the real links back.
+_links = {}
+_link_ids = count(1)
+
+
+def shorten_link(url: str) -> str:
+    """Store a booking link and return a short stand-in for the LLM to copy."""
+    link_id = next(_link_ids)
+    _links[link_id] = url
+    return f"https://tripscout.local/{link_id}"
+
+
+def restore_links(text: str) -> str:
+    """Replace every stand-in with its real link (unknown ones go to Google Travel)."""
+    return re.sub(
+        r"(?:https?://)?tripscout\.local/(\d+)",
+        lambda m: _links.get(int(m.group(1)), "https://www.google.com/travel"),
+        text,
+    )
 
 
 # =====================================================================
@@ -238,7 +272,7 @@ def search_google_flights(
     # can view/book these flights (free field in the response, no extra API call)
     flights_url = (data.get("search_metadata") or {}).get("google_flights_url")
     if flights_url:
-        lines.append(f"View/book these flights on Google Flights: {flights_url}")
+        lines.append(f"View/book these flights on Google Flights: {shorten_link(flights_url)}")
 
     return "\n".join(lines)
 
@@ -375,8 +409,12 @@ def search_hotels(
         lng = gps.get("longitude")
         location = f"({lat:.4f}, {lng:.4f})" if lat is not None and lng is not None else "N/A"
 
-        # Booking link: Google Hotels listing for this property
-        link = prop.get("serpapi_property_details_link") or "no link available"
+        # Booking link: Google Hotels page for this property, or a search for its name
+        token = prop.get("property_token")
+        if token:
+            link = f"https://www.google.com/travel/hotels/entity/{quote(token)}?hl=en"
+        else:
+            link = f"https://www.google.com/travel/search?hl=en&q={quote_plus(name)}"
 
         extras = []
         if stars:
@@ -395,14 +433,14 @@ def search_hotels(
             + f" | Per night: {per_night}"
             + (f" | Total stay: {total}" if total else "")
             + f" | Location: {location}"
-            + f" | Details/booking: {link}"
+            + f" | Details/booking: {shorten_link(link)}"
         )
 
     # Attach the direct Google Hotels URL for this exact search so the user
     # can browse/book these hotels (free field in the response, no extra API call)
     hotels_url = (data.get("search_metadata") or {}).get("google_hotels_url")
     if hotels_url:
-        lines.append(f"View/book these hotels on Google Hotels: {hotels_url}")
+        lines.append(f"View/book these hotels on Google Hotels: {shorten_link(hotels_url)}")
 
     return "\n".join(lines)
 
@@ -568,7 +606,8 @@ class TravelChatbot:
                 last = event["messages"][-1]
                 if last.type == "ai":
                     answer = last.content
-        return answer or "Sorry, I couldn't generate an answer."
+        # The saved history keeps the stand-ins, so follow-up answers stay correct too
+        return restore_links(answer) or "Sorry, I couldn't generate an answer."
 
     def get_history(self) -> List[BaseMessage]:
         """Return the conversation history for this thread."""
