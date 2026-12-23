@@ -25,6 +25,7 @@ from langchain_community.retrievers import BM25Retriever
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.checkpoint.memory import MemorySaver
+from pydantic import BaseModel, Field
 
 load_dotenv()
 
@@ -37,8 +38,8 @@ CHUNK_OVERLAP = 100
 RETRIEVAL_K = 6
 
 SYSTEM_PROMPT = """You are a helpful travel information assistant for budget travellers,
-with access to three tools: live flight search, live hotel search, and a
-local travel guide knowledge base.
+with access to four tools: live flight search, live hotel search, a
+local travel guide knowledge base, and a trip total calculator.
 
 Always be concise, friendly, and practical.
 
@@ -79,15 +80,20 @@ Choose the tool based on what the user is asking:
          + (number of nights). Use sort_by="3" and compare the total
          stay prices.
      (c) FLIGHT + HOTEL comparison: for each window, call both tools
-         (one flight search + one hotel search), then combine:
-         total cost = round-trip flight price + (hotel per-night price
-         x number of nights). Rank the windows by total cost and
-         recommend the cheapest.
+         (one flight search + one hotel search), then call
+         calculate_trip_totals once with every window as an option.
+         Recommend the cheapest.
    - Present the comparison as a clear table or list showing each
      window's flight cost, hotel cost, and combined total, then state
      the cheapest window explicitly. Include the booking links for the
      recommended window.
 --- End of Tool Routing Rules ---
+
+--- TRIP TOTAL RULES ---
+Never work out a combined cost yourself. Before you state any flight +
+hotel total, group total, or cost per person, call calculate_trip_totals
+and copy its figures exactly. If you haven't called it, don't give a total.
+--- End of Trip Total Rules ---
 
 --- LINK RULES ---
 Links in tool results are short: https://tripscout.local/ and a number. Copy
@@ -197,8 +203,8 @@ def search_google_flights(
         return_date: Return date in YYYY-MM-DD format (required if type is "1").
 
     Returns:
-        A formatted summary of the top 3 best flights (airline, price,
-        departure time, duration), or an error message.
+        A formatted summary of the top 3 best flights (airline, price in
+        USD for ONE adult, departure time, duration), or an error message.
     """
     api_key = os.getenv("SERPAPI_API_KEY")
     if not api_key:
@@ -262,7 +268,7 @@ def search_google_flights(
             first_leg = legs[0]
             airline = first_leg.get("airline", airline)
             dep_time = first_leg.get("departure_airport", {}).get("time", "")
-        price_str = f"${price}" if price is not None else "price unavailable"
+        price_str = f"${price} per adult" if price is not None else "price unavailable"
         dur_str = f"{duration} min" if duration is not None else "duration unknown"
         lines.append(
             f"{i}. {airline} | Price: {price_str} | Departs: {dep_time or 'N/A'} | Duration: {dur_str}"
@@ -445,6 +451,63 @@ def search_hotels(
     return "\n".join(lines)
 
 
+class TripOption(BaseModel):
+    """One way to do the trip, e.g. one date window."""
+
+    label: str = Field(description='Short name, e.g. "10-14 March, Hotel Lucky"')
+    flight_fares: List[float] = Field(
+        default_factory=list,
+        description="Fare for ONE traveller for each flight booking, in USD. A round trip is one fare.",
+    )
+    hotel_stays: List[float] = Field(
+        default_factory=list,
+        description='The "Total stay" price of each hotel booking (all nights, whole group), in USD.',
+    )
+
+
+def format_usd(amount: float) -> str:
+    return f"${amount:,.2f}".removesuffix(".00")
+
+
+@tool
+def calculate_trip_totals(options: List[TripOption], travellers: int) -> str:
+    """Add up flight and hotel prices, for the whole group and per person.
+
+    Always use this instead of adding prices yourself. Prices must be in USD,
+    so search hotels with currency="USD" when you need a combined total.
+
+    Args:
+        options: The trip options to total. Pass all of them in one call to
+            compare them.
+        travellers: Number of people travelling.
+
+    Returns:
+        The totals for each option, cheapest first, or an error message.
+    """
+    if travellers < 1:
+        return "Error: travellers must be at least 1."
+    if not options:
+        return "Error: give at least one option."
+
+    totals = []
+    for option in options:
+        prices = option.flight_fares + option.hotel_stays
+        if not prices or min(prices) < 0:
+            return f"Error: option '{option.label}' needs at least one price, and no negative ones."
+        total = sum(option.flight_fares) * travellers + sum(option.hotel_stays)
+        parts = [f"flight {format_usd(fare)} x {travellers}" for fare in option.flight_fares]
+        parts += [f"hotel {format_usd(stay)}" for stay in option.hotel_stays]
+        totals.append((total, option.label, " + ".join(parts)))
+
+    lines = [f"Totals for {travellers} traveller(s) in USD, cheapest first:"]
+    for i, (total, label, parts) in enumerate(sorted(totals, key=lambda t: t[0]), start=1):
+        lines.append(
+            f"{i}. {label} | Group total: {format_usd(total)} | "
+            f"Per person: {format_usd(total / travellers)} | {parts}"
+        )
+    return "\n".join(lines)
+
+
 # =====================================================================
 # Document Loading & Indexing
 # =====================================================================
@@ -532,8 +595,8 @@ class TravelChatbot:
             temperature=0.3,
         )
 
-        # Bind the flight, hotel & travel guide tools to the LLM
-        self.tools = [search_google_flights, search_hotels, search_travel_guides]
+        # Bind the flight, hotel, travel guide & trip total tools to the LLM
+        self.tools = [search_google_flights, search_hotels, search_travel_guides, calculate_trip_totals]
         self.llm_with_tools = self.llm.bind_tools(self.tools)
 
         # Build retrieval index from md/ folder and expose it to the
@@ -562,7 +625,8 @@ class TravelChatbot:
 
             # Agent loop: let the LLM call tools until it produces a final answer
             response = None
-            for _ in range(12):  # cap tool-call rounds (6-window comparisons need up to 12)
+            # Cap the rounds: a 6-window comparison needs up to 12 searches, 1 total and the answer
+            for _ in range(14):
                 response = self.llm_with_tools.invoke(messages)
 
                 if not response.tool_calls:

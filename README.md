@@ -15,6 +15,7 @@ destinations + European cities).
   budget eats, hostels, cheap drinks, commute tips) retrieved on demand via BM25
 - 🧠 **Smart tool routing** — the LLM picks the right tool per question; date
   comparisons (e.g. "which week is cheapest?") are capped at 6 windows
+- 🧮 **Trip totals** — the app adds up flight and hotel costs, not the LLM
 - 💬 **ChatGPT-style UI** — daisyUI + Tailwind, markdown formatting, clickable
   booking links, loading animations
 
@@ -78,7 +79,7 @@ retrieval index is rebuilt from `md/` at startup.
 
 ```
 app.py            Flask server: GET / (UI), POST /chat (API)
-chatbot.py        LangGraph agent: 3 tools + tool routing rules
+chatbot.py        LangGraph agent: 4 tools + tool routing rules
 build_guides.py  Wikivoyage -> md/ pipeline (re-runnable)
 templates/       Chat frontend (daisyUI + Tailwind via CDN)
 md/              Generated city guides (62 cities)
@@ -91,6 +92,7 @@ md/              Generated city guides (62 cities)
    - Flights → `search_google_flights` (SerpApi)
    - Hotels → `search_hotels` (SerpApi)
    - Activities/food/transport → `search_travel_guides` (local BM25)
+   - Combined costs → `calculate_trip_totals` (plain arithmetic in Python)
    - Unsure → defaults to the travel guides tool
 3. Tools return compact, parsed results (top 3 + booking links)
 4. The LLM composes a grounded answer with markdown + links
